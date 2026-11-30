@@ -1496,7 +1496,7 @@
         ...drillData.map((row) => row.branch),
         ...Object.keys(data.branchTotals || {})
       ].filter(Boolean))].sort((a, b) => a.localeCompare(b, "id"));
-      months = [...new Set(data.weeks.map((week) => week.month).filter(Boolean))];
+      months = [...new Set(data.weeks.filter(attendancePeriodIsVisible).map((week) => week.month).filter(Boolean))];
       weekNames = [...new Set(data.weeks.map((week) => week.week).filter(Boolean))].sort((a, b) => weekNumber(a) - weekNumber(b));
     }
 
@@ -1649,8 +1649,8 @@
     function weekMatches(item, filters) {
       const student = byId.get(item.studentId);
       if (!student) return false;
+      if (!attendancePeriodIsVisible(item)) return false;
       const start = itemWeekStart(item);
-      if (start && start > DASHBOARD_MIN_TODAY) return false;
       const currentOrder = dashboardCurrentPeriodOrder();
       if (currentOrder != null && Number.isFinite(item.periodOrder) && item.periodOrder > currentOrder) return false;
       const studentStart = attendanceStartDate(student);
@@ -1684,6 +1684,19 @@
       if (periodByLabel?.start) return periodByLabel.start;
       const keyStart = String(item.weekKey || "").split("|")[2];
       return String(keyStart || "").match(/^\d{4}-\d{2}-\d{2}$/) ? keyStart : "";
+    }
+
+    function attendancePeriodIsVisible(item) {
+      const start = itemWeekStart(item);
+      if (!start || start > DASHBOARD_MIN_TODAY) return false;
+      const periodMonth = monthOrder(item.month);
+      if (periodMonth < 1 || periodMonth > 12) return true;
+      const startYear = Number(start.slice(0, 4));
+      const startMonth = Number(start.slice(5, 7));
+      if (!Number.isFinite(startYear) || !Number.isFinite(startMonth)) return false;
+      const periodYear = periodMonth < startMonth ? startYear + 1 : startYear;
+      const periodMonthStart = `${periodYear}-${String(periodMonth).padStart(2, "0")}-01`;
+      return periodMonthStart <= DASHBOARD_MIN_TODAY;
     }
 
     function dashboardCurrentPeriodOrder() {
@@ -1993,10 +2006,7 @@
       const statusText = statusLevel === "good" ? "Aman" : statusLevel === "warn" ? "Perlu Perhatian" : "Kritis";
       const studentCount = new Set(rows.map((row) => row.studentId || row.student)).size;
       const classWeekRows = filteredWeekRows(filters, false)
-        .filter((row) => {
-          const start = itemWeekStart(row);
-          return !start || start <= DASHBOARD_MIN_TODAY;
-        });
+        .filter(attendancePeriodIsVisible);
       const trendRows = summarizeAttendanceRowsByClassWeek(classWeekRows);
       const priorityRows = summarizeAttendanceRowsByStudent(classWeekRows)
         .filter((row) => row.student)
@@ -6396,6 +6406,12 @@
       const student = findSelectedDrillStudent(studentName.toLowerCase());
       const selectedMonth = $("drillMonthSelect").value;
       const selectedWeek = $("drillWeekSelect").value;
+      if (selectedMonth && !selectedWeek) {
+        const monthlyText = buildMonthlyDrillWhatsAppMessage(studentName, student, selectedMonth);
+        if (!monthlyText) return;
+        window.open(`https://wa.me/?text=${encodeURIComponent(monthlyText)}`, "_blank", "noopener");
+        return;
+      }
       const weekDates = selectedWeek ? drillWeekRange(selectedMonth, selectedWeek) : [];
       const isRunningWeek = Boolean(selectedWeek && weekDates.includes(DASHBOARD_MIN_TODAY));
       const shareWeekDates = isRunningWeek ? weekDates.filter((date) => date < DASHBOARD_MIN_TODAY) : weekDates;
@@ -6468,6 +6484,81 @@
       }
       const text = lines.join("\n").trim();
       window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, "_blank", "noopener");
+    }
+
+    function buildMonthlyDrillWhatsAppMessage(studentName, student, selectedMonth) {
+      const selectedClass = $("drillClassSelect").value || student?.class || "";
+      const studentKey = studentName.toLowerCase();
+      const periods = data.weeks
+        .filter((period) => sameDrillMonth(period.month, selectedMonth) && period.start && period.start <= DASHBOARD_MIN_TODAY)
+        .sort(comparePeriod);
+      if (!periods.length) return "";
+      const shortPeriodDate = (date) => date ? new Intl.DateTimeFormat("id-ID", { day: "2-digit", month: "short", year: "numeric" }).format(new Date(`${date}T00:00:00`)) : "";
+      const weekSummaries = periods.map((period) => {
+        const targetDates = drillWeekRange(period.month, period.week);
+        const isRunning = targetDates.includes(DASHBOARD_MIN_TODAY);
+        const reportDates = isRunning ? targetDates.filter((date) => date < DASHBOARD_MIN_TODAY) : targetDates.filter((date) => date <= DRILL_MENU_DATE);
+        const rows = drillData.filter((row) => String(row.student || "").trim().toLowerCase() === studentKey && reportDates.includes(row.date));
+        const target = targetDates.reduce((sum, date) => sum + drillExpectedTargetForDate(selectedClass, studentKey, student, date), 0);
+        const total = rows.reduce((sum, row) => sum + (Number(row.total) || 0), 0);
+        const correct = rows.reduce((sum, row) => sum + (Number(row.correct) || 0), 0);
+        return { period, targetDates, target, total, correct, isRunning };
+      });
+      const monthlyTarget = weekSummaries.reduce((sum, item) => sum + item.target, 0);
+      const monthlyTotal = weekSummaries.reduce((sum, item) => sum + item.total, 0);
+      const monthlyCorrect = weekSummaries.reduce((sum, item) => sum + item.correct, 0);
+      const monthlyPercent = monthlyTarget ? Math.round((monthlyCorrect / monthlyTarget) * 100) : 0;
+      const remaining = Math.max(0, monthlyTarget - monthlyCorrect);
+      const reachedTarget = monthlyTarget > 0 && monthlyCorrect >= monthlyTarget;
+      const firstDate = weekSummaries[0].targetDates[0];
+      const lastDate = weekSummaries.at(-1).targetDates.at(-1);
+      const periodLabel = `${shortPeriodDate(firstDate)} - ${shortPeriodDate(lastDate)}`;
+      const dailyTarget = weekSummaries[0].targetDates.length
+        ? drillExpectedTargetForDate(selectedClass, studentKey, student, weekSummaries[0].targetDates[0])
+        : 0;
+      const isPastPeriod = Boolean(lastDate && lastDate < DASHBOARD_MIN_TODAY);
+      const lines = [
+        `${isPastPeriod ? "*Laporan Hasil Drill Soal" : "*Laporan Progres Drill Soal"} ${studentName}*`,
+        `Periode: *${periodLabel}*`,
+        `Target Drill: *${dailyTarget} soal benar / hari*`,
+        "",
+        reachedTarget
+          ? `Selamat, Ananda sudah berhasil mencapai target bulan ini dengan menyelesaikan *${monthlyCorrect}* dari ${monthlyTarget} soal benar dengan capaian *${monthlyPercent}%*.`
+          : isPastPeriod
+            ? `Ananda telah menyelesaikan *${monthlyCorrect} dari target ${monthlyTarget} soal benar* pada periode tersebut dengan capaian *${monthlyPercent}%*. Masih terdapat *${remaining} soal benar* yang belum tercapai.`
+            : `Ananda telah menyelesaikan *${monthlyCorrect} soal benar* dari target *${monthlyTarget} soal benar* pada bulan ini dengan capaian *${monthlyPercent}%*. Masih terdapat *${remaining} soal benar* yang perlu diselesaikan.`,
+        ""
+      ];
+      weekSummaries.forEach(({ period, targetDates, target, total, correct }) => {
+        const accuracy = total ? Math.round((correct / total) * 100) : 0;
+        const achievement = target ? Math.round((correct / target) * 100) : 0;
+        lines.push(
+          `*${period.week} (${shortPeriodDate(targetDates[0])} - ${shortPeriodDate(targetDates.at(-1))})*`,
+          `Target: ${target} soal benar`,
+          `Jumlah Drill: ${total}`,
+          `Jumlah Benar: ${correct} (${accuracy}%)`,
+          `% Achievement: *${achievement}%*`,
+          ""
+        );
+      });
+      if (reachedTarget) {
+        lines.push(
+          "",
+          "Semoga pencapaian ini menjadi motivasi untuk terus berkembang.",
+          "*Jangan cepat puas, ya. Tetap semangat dan usahakan mengerjakan drill setiap hari agar konsistensinya tetap terjaga dan target periode berikutnya bisa kembali tercapai.*",
+          "Mohon dukungan Bapak/Ibu untuk terus mengingatkan dan mendampingi Ananda dalam menjaga kebiasaan baik ini.",
+          "Terima kasih atas dukungan Bapak/Ibu."
+        );
+      } else if (isPastPeriod) {
+        lines.push(
+          "",
+          "Kami berharap pada bulan berikutnya Ananda dapat lebih konsisten dalam mengerjakan drill setiap hari agar target dapat tercapai dengan lebih baik.",
+          "Mohon dukungan Bapak/Ibu untuk terus mengingatkan dan mendampingi Ananda dalam menjaga konsistensi belajarnya."
+        );
+      } else {
+        lines.push("", `Diharapkan Ananda dapat segera melanjutkan pengerjaan drill dan memenuhi target tersebut paling lambat hari *${safeFormatLongDate(lastDate)} pukul 23.59 WITA*. Kami mohon bantuan Bapak/Ibu untuk turut mengawasi dan memastikan target tersebut dapat diselesaikan tepat waktu.`);
+      }
+      return lines.join("\n").trim();
     }
 
     function buildDrillImageInsight(student, dates, rows, displayRow) {
